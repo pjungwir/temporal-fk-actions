@@ -1,0 +1,42 @@
+/* Colours for temporal-fk-actions.html.  Edit and re-run md_to_html.py.
+   Every value the page uses is here; the light set is the default and the
+   dark set applies when the reader's system asks for it. */
+:root {
+  --page-bg:      #ffffff;
+  --page-fg:      #24292f;
+  --muted:        #6e7781;
+  --rule:         #d8dee4;
+  --link:         #0550ae;
+
+  --code-bg:      #f6f8fa;
+  --code-fg:      #24292f;
+  --code-border:  #e3e7eb;
+
+  --sql-keyword:  #2f6f9f;   /* SELECT, FOR PORTION OF, ... */
+  --sql-function: #6f42c1;   /* range_agg, coalesce, daterange */
+  --sql-string:   #b8836b;   /* the range and date literals: kept light */
+  --sql-number:   #0550ae;
+  --sql-operator: #8b949e;   /* && * <@ = , ; ( ) */
+  --sql-comment:  #6e7781;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page-bg:      #0d1117;
+    --page-fg:      #c9d1d9;
+    --muted:        #8b949e;
+    --rule:         #30363d;
+    --link:         #58a6ff;
+
+    --code-bg:      #161b22;
+    --code-fg:      #c9d1d9;
+    --code-border:  #30363d;
+
+    --sql-keyword:  #79c0ff;
+    --sql-function: #d2a8ff;
+    --sql-string:   #ffc9a8;   /* light enough to read on the dark block */
+    --sql-number:   #79c0ff;
+    --sql-operator: #8b949e;
+    --sql-comment:  #8b949e;
+  }
+}

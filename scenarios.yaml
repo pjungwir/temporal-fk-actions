@@ -1,0 +1,592 @@
+# Scenarios for generate.py.
+#
+# Structure:
+#   sections         one per ON UPDATE/ON DELETE referential action
+#     subsections    one per shape of command (FOR PORTION OF or not, and what
+#                    the SET list touches)
+#       subsubsections   one per arrangement of valid time between the
+#                        referenced and referencing rows
+#         scenarios  one per command
+#
+# A scenario inherits its subsection's `defaults` and its subsubsection's
+# `arrangement` (the rows both tables start with), then overrides what it
+# wants.  Bounds are years, always January 1st: [2019, 2023] means the
+# daterange [2019-01-01,2023-01-01).
+#
+# The four ON UPDATE sections run the same 36 commands, and the four ON DELETE
+# sections the same 17, so that any scenario can be compared across actions.
+# That is what the YAML anchors below are for.
+
+config:
+  pk_table: parent
+  fk_table: child
+  fk_constraint: child_fk
+  default_parent_id: "[0,1)"
+  timeline: [2018, 2025]
+  cell: 12
+  margin: 12
+
+doc:
+  title: Temporal foreign key referential actions in PostgreSQL
+  intro: |
+    Every scenario on this page shows one command run against a temporal
+    foreign key: a diagram of what both tables held before it, and another of
+    what they hold once the constraint's referential action has done its work.
+
+    ```sql
+    CREATE TABLE parent (
+      id int4range,
+      valid_at daterange,
+      CONSTRAINT parent_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)
+    );
+
+    CREATE TABLE child (
+      id int4range,
+      valid_at daterange,
+      parent_id int4range DEFAULT '[0,1)',
+      CONSTRAINT child_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS),
+      CONSTRAINT child_fk FOREIGN KEY (parent_id, PERIOD valid_at)
+        REFERENCES parent (id, PERIOD valid_at)
+        ON UPDATE <action> ON DELETE <action>
+    );
+    ```
+
+    ### How to read the diagrams
+
+    Time runs left to right, one column per year, and the year labels mark
+    January 1st. Each box is one table row, drawn across its `valid_at`. The
+    name in the left margin says which table the rows beside and below it
+    belong to: `parent` first, then `child`.
+
+    Inside a box, the first line names the row (`P1` for a `parent` row, `C1`
+    for a `child` row; `P1a` and `P1b` are the two rows a split left behind).
+    The second line is the row's key: `parent.id` for the referenced table,
+    `parent_id` for the referencing table.
+
+    | Colour | Meaning |
+    |---|---|
+    | white | the row is untouched |
+    | yellow | the row's key or valid time changed |
+    | red, `gone` | that history is no longer in the table |
+
+    Boxes drawn on one line are separate rows that happen not to overlap; the
+    referenced table's primary key is `(id, valid_at WITHOUT OVERLAPS)`, so two
+    rows with the same `id` never do.
+
+    The `SET DEFAULT` scenarios start with an extra referenced row `P0` for
+    `parent_id`'s default of `[0,1)` to point at. Without it the action would
+    only trade one violation for another.
+
+    ### Where the behaviour comes from
+
+    The outcomes are computed by a model of the referenced side's triggers
+    rather than by running each command, so that a scenario can be described
+    instead of scripted. The model is a transcription of `ri_triggers.c` on the
+    `valid-time` branch — `RI_FKey_period_cascade_del`,
+    `RI_FKey_period_cascade_upd`, `tri_set` and `ri_restrict` — and of the three
+    functions that decide which history an action applies to:
+
+    - **the enforced range** (`restrict_enforced_range`): the history the
+      command reached, which is the old row's `valid_at` trimmed by the
+      statement's `FOR PORTION OF` if it had one.
+    - **the kept range** (`kept_enforced_range`): the history the row kept and
+      changed. With `FOR PORTION OF` that is the targeted history, because
+      everything outside it survives as temporal leftovers; without it, it is
+      `old.valid_at * new.valid_at`.
+    - **the lost ranges** (`lost_enforced_ranges`): the history the row lost,
+      which is nothing at all with `FOR PORTION OF`, and otherwise
+      `old.valid_at` minus `new.valid_at` — up to two spans, since removing a
+      range from the middle of another leaves one on either side.
+
+    Each action then reduces to a `FOR PORTION OF` statement against the
+    referencing table; only the target bounds differ.
+
+    - `NO ACTION` runs no statement. It errors when a referencing row's history
+      inside the old row's `valid_at` is no longer covered by rows that still
+      carry the old key. Coverage is checked against `range_agg` of the
+      surviving rows, so a row that has been split, shortened at one end, or
+      replaced by a neighbour can still satisfy the reference.
+    - `CASCADE` on delete deletes the enforced range from the referencing rows.
+      On update it deletes each lost span, and then, only if the scalar part of
+      the key changed, cascades the new key over the kept range. The two
+      statements target disjoint history, so their order does not matter.
+    - `SET NULL` and `SET DEFAULT` null out (or default out) the enforced
+      range, except on an update that left the scalar key alone: there they
+      touch only the lost spans, since references to the kept history are still
+      valid. `SET DEFAULT` finishes by re-running the `NO ACTION` check, as it
+      has always done for non-temporal foreign keys.
+
+    The statements shown under each diagram are the ones the triggers build.
+    The real ones are prepared with parameters (`$1` for the key, `$n` for the
+    `FOR PORTION OF` target) and are shown here with the values inlined.
+
+    Every scenario on this page has been replayed against a server built from
+    that branch and agrees with it — the resulting rows, and where a command
+    fails, the error message and its detail. `verify.py` does that, and is the
+    thing to run first if a diagram looks wrong.
+
+    Temporal `CASCADE`, `SET NULL` and `SET DEFAULT` all need `FOR PORTION OF`
+    to express themselves, which is why they arrived with it. Multiranges
+    behave exactly as the ranges here do, with one difference: a multirange
+    column can hold a discontiguous value, so where a range column has to leave
+    two rows behind, a multirange column leaves one.
+
+# ---------------------------------------------------------------------------
+# The arrangements of valid time between the referenced and referencing rows.
+# Each becomes a subsubsection.
+# ---------------------------------------------------------------------------
+
+arrangements:
+
+  exact:
+    title: The referencing row's valid time matches the referenced row's
+    intro: |
+      The simplest arrangement: one referenced row, one referencing row, the
+      same `valid_at`.
+    target: {id: "[1,2)", at: 2020}
+    pk:
+      - {id: "[1,2)", valid_at: [2019, 2023]}
+    fk:
+      - {id: "[10,11)", valid_at: [2019, 2023], parent_id: "[1,2)"}
+
+  fk-inside:
+    title: The referencing row's valid time is inside the referenced row's
+    intro: |
+      The referenced row has history to spare on both sides, so a command can
+      reach history nobody references.
+    target: {id: "[1,2)", at: 2019}
+    pk:
+      - {id: "[1,2)", valid_at: [2018, 2025]}
+    fk:
+      - {id: "[10,11)", valid_at: [2020, 2023], parent_id: "[1,2)"}
+
+  fk-leading:
+    title: The referencing row starts with the referenced row and ends earlier
+    intro: |
+      Only the referenced row's later history is unreferenced, which makes the
+      two ends behave differently.
+    target: {id: "[1,2)", at: 2020}
+    pk:
+      - {id: "[1,2)", valid_at: [2019, 2024]}
+    fk:
+      - {id: "[10,11)", valid_at: [2019, 2021], parent_id: "[1,2)"}
+
+  fk-trailing:
+    title: The referencing row starts later and ends with the referenced row
+    intro: |
+      The mirror image of the previous arrangement.
+    target: {id: "[1,2)", at: 2020}
+    pk:
+      - {id: "[1,2)", valid_at: [2019, 2024]}
+    fk:
+      - {id: "[10,11)", valid_at: [2022, 2024], parent_id: "[1,2)"}
+
+  fk-spans-two-pk:
+    title: The referencing row spans two adjacent referenced rows
+    intro: |
+      `P1` and `P2` share an `id`, so together they satisfy `C1`, and the
+      command only touches `P1`. This is the arrangement where a referencing
+      row can survive losing its half of the coverage — or fail to.
+    target: {id: "[1,2)", at: 2020}
+    pk:
+      - {id: "[1,2)", valid_at: [2019, 2021]}
+      - {id: "[1,2)", valid_at: [2021, 2024]}
+    fk:
+      - {id: "[10,11)", valid_at: [2019, 2024], parent_id: "[1,2)"}
+
+  two-fk-rows:
+    title: Two referencing rows share one referenced row
+    intro: |
+      Referential actions are statements against the referencing table, not
+      per-row fixups, so one command can reach several referencing rows and
+      the gap between them.
+    target: {id: "[1,2)", at: 2019}
+    pk:
+      - {id: "[1,2)", valid_at: [2018, 2025]}
+    fk:
+      - {id: "[10,11)", valid_at: [2019, 2021], parent_id: "[1,2)"}
+      - {id: "[11,12)", valid_at: [2022, 2024], parent_id: "[1,2)"}
+
+# ---------------------------------------------------------------------------
+# The subsections, shared by the four sections of each event.
+# ---------------------------------------------------------------------------
+
+templates:
+
+  update_subsections: &update_subsections
+
+    - title: Commands using FOR PORTION OF
+      intro: |
+        `FOR PORTION OF` updates the targeted slice of the row and re-inserts
+        the rest as temporal leftovers, so the referenced row loses no history
+        at all: whatever the command did not target is still there, still under
+        the old key. The action therefore applies to the targeted history and
+        nothing else — the enforced range is `old.valid_at *` the target.
+
+        A `FOR PORTION OF` update cannot `SET` the range column (Postgres
+        raises `cannot update column "valid_at" because it is used in FOR
+        PORTION OF`), so these commands only set `id`.
+      defaults:
+        set_id: "[2,3)"
+        fpo: [2020, 2022]
+      subsubsections:
+        - arrangement: exact
+          scenarios:
+            - title: The portion covers the whole referenced row
+              fpo: [2019, 2023]
+              note: |
+                Targeting the row's entire duration leaves no leftovers, so
+                this behaves like a plain update that changed only the id.
+            - title: The portion covers the middle of the referenced row
+              fpo: [2020, 2022]
+            - title: The portion covers the start of the referenced row
+              fpo: [2019, 2021]
+            - title: The portion misses the referenced row entirely
+              fpo: [2024, 2025]
+              note: |
+                `FOR PORTION OF` adds an overlaps qualification to the scan, so
+                no row matches and nothing happens.
+        - arrangement: fk-inside
+          scenarios:
+            - title: The portion covers the whole referencing row
+              fpo: [2020, 2023]
+            - title: The portion covers the start of the referencing row
+              fpo: [2019, 2021]
+            - title: The portion misses the referencing row
+              fpo: [2023, 2025]
+              note: |
+                The referenced row is updated, but over history nobody
+                references.
+        - arrangement: fk-leading
+          scenarios:
+            - title: The portion covers the end of the referencing row
+              fpo: [2020, 2022]
+        - arrangement: fk-trailing
+          scenarios:
+            - title: The portion covers the start of the referencing row
+              fpo: [2020, 2023]
+        - arrangement: fk-spans-two-pk
+          scenarios:
+            - title: The portion covers the end of the first referenced row
+              fpo: [2020, 2021]
+        - arrangement: two-fk-rows
+          scenarios:
+            - title: The portion reaches both referencing rows and the gap
+              fpo: [2020, 2023]
+
+    - title: Commands not using FOR PORTION OF, changing only the id
+      intro: |
+        Without `FOR PORTION OF` the row keeps its whole duration but trades
+        its scalar key for a new one, so every referencing row that overlaps it
+        is affected over the whole overlap. There are no lost ranges.
+      defaults:
+        set_id: "[2,3)"
+      subsubsections:
+        - arrangement: exact
+          scenarios:
+            - title: The id changes
+        - arrangement: fk-inside
+          scenarios:
+            - title: The id changes
+        - arrangement: fk-leading
+          scenarios:
+            - title: The id changes
+        - arrangement: fk-trailing
+          scenarios:
+            - title: The id changes
+        - arrangement: fk-spans-two-pk
+          scenarios:
+            - title: The id changes
+        - arrangement: two-fk-rows
+          scenarios:
+            - title: The id changes
+
+    - title: Commands not using FOR PORTION OF, changing only valid_at
+      intro: |
+        Here the scalar part of the key is untouched, so referencing rows still
+        agree with the referenced row wherever it kept its history. Only the
+        history it *lost* needs attention — and since a shortened range can
+        lose a span at either end, there can be two of them.
+
+        Growing the range loses nothing, so it needs no attention at all.
+      subsubsections:
+        - arrangement: exact
+          scenarios:
+            - title: valid_at loses its start
+              set_valid: [2020, 2023]
+            - title: valid_at loses its end
+              set_valid: [2019, 2022]
+            - title: valid_at loses both ends
+              set_valid: [2020, 2022]
+              note: |
+                Two lost spans, so the action runs twice.
+            - title: valid_at grows
+              set_valid: [2018, 2025]
+            - title: valid_at moves to a disjoint span
+              set_valid: [2024, 2025]
+              note: |
+                Nothing is kept, so the whole old duration is lost.
+        - arrangement: fk-inside
+          scenarios:
+            - title: valid_at shrinks to just cover the referencing row
+              set_valid: [2020, 2023]
+            - title: valid_at shrinks into the referencing row
+              set_valid: [2021, 2023]
+        - arrangement: fk-leading
+          scenarios:
+            - title: valid_at loses its start
+              set_valid: [2020, 2024]
+        - arrangement: fk-trailing
+          scenarios:
+            - title: valid_at loses its end
+              set_valid: [2019, 2023]
+        - arrangement: fk-spans-two-pk
+          scenarios:
+            - title: The first referenced row loses its end
+              set_valid: [2019, 2020]
+        - arrangement: two-fk-rows
+          scenarios:
+            - title: valid_at shrinks into the gap between the referencing rows
+              set_valid: [2021, 2022]
+
+    - title: Commands not using FOR PORTION OF, changing both the id and valid_at
+      intro: |
+        The two halves of the old duration need opposite treatment. The history
+        the row lost is gone under any key, and the history it kept now carries
+        a different scalar key. Because the scalar key did change, both halves
+        get the same treatment from `SET NULL` and `SET DEFAULT`, so those can
+        target the old duration in one statement; `CASCADE` still has to split
+        the work, deleting the lost spans and cascading over the kept range.
+      defaults:
+        set_id: "[2,3)"
+      subsubsections:
+        - arrangement: exact
+          scenarios:
+            - title: The id changes and valid_at loses its end
+              set_valid: [2019, 2022]
+            - title: The id changes and valid_at loses both ends
+              set_valid: [2020, 2022]
+            - title: The id changes and valid_at moves to a disjoint span
+              set_valid: [2024, 2025]
+        - arrangement: fk-inside
+          scenarios:
+            - title: The id changes and valid_at shrinks into the referencing row
+              set_valid: [2021, 2023]
+        - arrangement: fk-leading
+          scenarios:
+            - title: The id changes and valid_at loses its start
+              set_valid: [2020, 2024]
+        - arrangement: fk-trailing
+          scenarios:
+            - title: The id changes and valid_at loses its end
+              set_valid: [2019, 2023]
+        - arrangement: fk-spans-two-pk
+          scenarios:
+            - title: The id changes and the first referenced row loses its end
+              set_valid: [2019, 2020]
+        - arrangement: two-fk-rows
+          scenarios:
+            - title: The id changes and valid_at shrinks into the gap
+              set_valid: [2021, 2022]
+
+  delete_subsections: &delete_subsections
+
+    - title: Commands using FOR PORTION OF
+      intro: |
+        `FOR PORTION OF` deletes the targeted slice of the row and re-inserts
+        the rest as temporal leftovers. The action therefore applies to the
+        targeted history and nothing else — the enforced range is
+        `old.valid_at *` the target.
+      defaults:
+        fpo: [2020, 2022]
+      subsubsections:
+        - arrangement: exact
+          scenarios:
+            - title: The portion covers the whole referenced row
+              fpo: [2019, 2023]
+              note: |
+                Targeting the row's entire duration leaves no leftovers, so
+                this behaves like a plain delete.
+            - title: The portion covers the middle of the referenced row
+              fpo: [2020, 2022]
+            - title: The portion covers the start of the referenced row
+              fpo: [2019, 2021]
+            - title: The portion misses the referenced row entirely
+              fpo: [2024, 2025]
+              note: |
+                `FOR PORTION OF` adds an overlaps qualification to the scan, so
+                no row matches and nothing happens.
+        - arrangement: fk-inside
+          scenarios:
+            - title: The portion covers the whole referencing row
+              fpo: [2020, 2023]
+            - title: The portion covers the start of the referencing row
+              fpo: [2019, 2021]
+            - title: The portion misses the referencing row
+              fpo: [2023, 2025]
+              note: |
+                History is deleted, but only history nobody references.
+        - arrangement: fk-leading
+          scenarios:
+            - title: The portion covers the end of the referencing row
+              fpo: [2020, 2022]
+        - arrangement: fk-trailing
+          scenarios:
+            - title: The portion covers the start of the referencing row
+              fpo: [2020, 2023]
+        - arrangement: fk-spans-two-pk
+          scenarios:
+            - title: The portion covers the end of the first referenced row
+              fpo: [2020, 2021]
+        - arrangement: two-fk-rows
+          scenarios:
+            - title: The portion reaches both referencing rows and the gap
+              fpo: [2020, 2023]
+
+    - title: Commands not using FOR PORTION OF
+      intro: |
+        A plain `DELETE` takes the row's entire duration, so the enforced range
+        is the whole of `old.valid_at`.
+
+        A delete has no `SET` list, which is why this event has two subsections
+        where the update event has four.
+      subsubsections:
+        - arrangement: exact
+          scenarios:
+            - title: The referenced row is deleted
+        - arrangement: fk-inside
+          scenarios:
+            - title: The referenced row is deleted
+        - arrangement: fk-leading
+          scenarios:
+            - title: The referenced row is deleted
+        - arrangement: fk-trailing
+          scenarios:
+            - title: The referenced row is deleted
+        - arrangement: fk-spans-two-pk
+          scenarios:
+            - title: The first referenced row is deleted
+        - arrangement: two-fk-rows
+          scenarios:
+            - title: The referenced row is deleted
+
+# ---------------------------------------------------------------------------
+# Sections
+# ---------------------------------------------------------------------------
+
+sections:
+
+  - title: ON UPDATE NO ACTION
+    event: update
+    action: no-action
+    intro: |
+      `NO ACTION` changes nothing in the referencing table; it only asks
+      whether the update left the references satisfied, and raises an error if
+      it did not. For a temporal foreign key that question is narrower than it
+      looks. A referencing row is only checked over its overlap with the row
+      that changed — history beyond it is somebody else's problem — and the
+      check is satisfied by `range_agg` of every surviving row that still has
+      the old key. So a referenced row can be split, shortened, or superseded
+      by a neighbour and the reference can still stand.
+
+      The whole check is one query, which also looks for replacement rows,
+      unlike the non-temporal case where that is a separate lookup.
+    subsections: *update_subsections
+
+  - title: ON UPDATE CASCADE
+    event: update
+    action: cascade
+    intro: |
+      `CASCADE` has to do two different things at once on an update, because
+      the old duration splits in two. The history the row lost is deleted from
+      the referencing rows; the history it kept has the new key cascaded onto
+      it. The two statements target disjoint history — the lost spans and the
+      kept range cannot overlap — and both select on the old key, so the order
+      they run in does not change the result.
+
+      Cascading to the kept history is only needed when the scalar part of the
+      key changed: otherwise the referencing rows already agree with the
+      referenced row there, and the cascade would write back the same values it
+      found.
+    subsections: *update_subsections
+
+  - title: ON UPDATE SET NULL
+    event: update
+    action: set-null
+    intro: |
+      `SET NULL` nulls `parent_id` over the history the reference can no longer
+      stand on. When the scalar part of the key changed that is the whole
+      enforced range; when it did not, it is only the lost spans, because
+      references to the kept history are still valid and nulling them would
+      discard a live reference.
+
+      A null `parent_id` satisfies the constraint under `MATCH SIMPLE`, so
+      nulling never needs a follow-up check.
+    subsections: *update_subsections
+
+  - title: ON UPDATE SET DEFAULT
+    event: update
+    action: set-default
+    intro: |
+      `SET DEFAULT` targets exactly the same history as `SET NULL`, but writes
+      `parent_id`'s default instead of a null — here `[0,1)`, which the extra
+      referenced row `P0` covers for the whole timeline.
+
+      Because the default is a real key, two more checks apply. The rewritten
+      referencing rows are themselves checked against the constraint, so the
+      default has to be present in the referenced table over the history it is
+      written to. And the action finishes by re-running the `NO ACTION`
+      trigger, in case the default happened to be the very key that just
+      changed, which would leave the violation in place. That recheck is not a
+      temporal addition: non-temporal `SET DEFAULT` has always ended the same
+      way.
+    subsections: *update_subsections
+
+  - title: ON DELETE NO ACTION
+    event: delete
+    action: no-action
+    intro: |
+      As on update, `NO ACTION` only asks whether the references survived. A
+      plain `DELETE` takes the row's whole duration, so the answer depends
+      entirely on whether some other row with the same `id` covers the
+      referencing history. A `DELETE FOR PORTION OF` leaves the untargeted
+      history behind as leftovers, and those leftovers are exactly the
+      replacement rows the check looks for.
+    subsections: *delete_subsections
+
+  - title: ON DELETE CASCADE
+    event: delete
+    action: cascade
+    intro: |
+      On delete there is no kept history and no new key, so `CASCADE` reduces
+      to one statement: delete the enforced range from the referencing rows.
+
+      Note what that does *not* do. It deletes history, not rows. A referencing
+      row that reaches beyond the deleted duration keeps the rest of itself,
+      and one that straddled it comes back as two rows.
+    subsections: *delete_subsections
+
+  - title: ON DELETE SET NULL
+    event: delete
+    action: set-null
+    intro: |
+      A delete has no kept history, so `SET NULL` always targets the whole
+      enforced range: the deleted duration, trimmed by `FOR PORTION OF` if the
+      statement had one. The referencing rows keep their history and lose their
+      reference over exactly that span.
+    subsections: *delete_subsections
+
+  - title: ON DELETE SET DEFAULT
+    event: delete
+    action: set-default
+    intro: |
+      Like `ON DELETE SET NULL`, but writing `parent_id`'s default of `[0,1)`,
+      which the extra referenced row `P0` covers for the whole timeline. The
+      rewritten rows are checked against the constraint, and the action
+      finishes by re-running the `NO ACTION` trigger, as non-temporal
+      `SET DEFAULT` has always done.
+
+      A real constraint can also name a subset of the referencing columns
+      (`ON DELETE SET DEFAULT (parent_id)`), which only matters when the key
+      has more than one scalar column; this one does not.
+    subsections: *delete_subsections
